@@ -2,9 +2,10 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+import pytest
 
 from app.engine import TradingEngine
-from app.loss_guard import LossGuard
+from app.loss_guard import KST, LossGuard
 
 NOW = datetime(2026, 11, 16, 1, 0, tzinfo=timezone.utc)  # KST 10:00, 월요일
 SETTINGS = SimpleNamespace(daily_loss_limit_pct=0.03, stop_loss_pct=0.08)
@@ -114,6 +115,20 @@ def test_engine_sizes_and_tags_an_agent_pullback_buy():
     api.place_order.assert_not_called()
 
 
+@pytest.mark.parametrize("verdict, action, quantity", [("PASS", "BUY", 28), ("HOLD", "HOLD", 0)])
+def test_pullback_buy_still_requires_gemini_confirmation(verdict, action, quantity):
+    engine, api = _engine({"totalAssetValue": 50_000_000, "availableCash": 50_000_000, "holdings": []})
+    engine.s.gemini_required_for_buy = True
+    engine.gemini = Mock(key="test")
+    engine.gemini.review.return_value = {"status": "ok", "verdict": verdict, "reason": "test"}
+    with patch("app.engine.technical_signal", return_value=PULLBACK):
+        result = engine.run_cycle(scan_only=True)[0]
+    assert (result["action"], result["quantity"]) == (action, quantity)
+    assert result["agent_tag"] == ("loss_guard:PULLBACK_BUY" if verdict == "PASS" else None)
+    engine.gemini.review.assert_called_once()
+    api.place_order.assert_not_called()
+
+
 def test_store_keeps_the_tag_and_migrates_an_existing_orders_table(tmp_path):
     from app.storage import Store
     path = tmp_path / "t.db"
@@ -128,4 +143,33 @@ def test_store_keeps_the_tag_and_migrates_an_existing_orders_table(tmp_path):
     store.order("005930", "BUY", 1, 70000, "FILLED", {"orderId": 2})
     assert store.db.execute("SELECT symbol, tag FROM orders ORDER BY id").fetchall() == [
         ("000660", None), ("005930", "loss_guard:STOP_LOSS"), ("005930", None)]
+    store.db.close()
+
+
+def test_recovered_stop_preserves_tag_and_blocks_reentry_on_server_submission_day(tmp_path):
+    from app.cloud_recovery import reconcile_orders
+    from app.storage import Store
+    store = Store(str(tmp_path / "recovered.db"))
+    guard = LossGuard(SETTINGS, store.db)
+    request = {"action": "SELL", "quantity": 10, "price": 70000,
+               "agent_tag": "loss_guard:STOP_LOSS", "loss_guard": {"trigger": "STOP_LOSS"}}
+    identity = store.begin_order("005930", request)
+    store.db.execute("UPDATE order_intents SET at=? WHERE id=?", (NOW.isoformat(), identity))
+    store.db.commit()
+    store.finish_order(identity, "UNKNOWN", {"error_type": "Timeout"})
+    api = Mock()
+    api.orders.return_value = {"totalPages": 1, "orders": [{
+        "orderId": 42, "symbol": "005930", "side": "SELL", "quantity": 10,
+        "status": "FILLED", "createdAt": (NOW + timedelta(seconds=2)).isoformat()}]}
+    # Recovery may run the next day; it must not block the wrong day.
+    assert reconcile_orders(store, api, now=NOW + timedelta(days=1))
+    assert store.db.execute("SELECT tag FROM orders").fetchone()[0] == "loss_guard:STOP_LOSS"
+    day = {"day": NOW.astimezone(KST).date().isoformat(),
+           "buy_halted": False}
+    assert guard.review("005930", "BUY", 70000, None, day)["trigger"] == "REENTRY_BLOCK"
+    tomorrow = {**day, "day": (NOW + timedelta(days=1)).date().isoformat()}
+    assert guard.review("005930", "BUY", 70000, None, tomorrow)["action"] == "BUY"
+    assert reconcile_orders(store, api)
+    assert store.db.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == 1
+    api.place_order.assert_not_called()
     store.db.close()
